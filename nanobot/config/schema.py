@@ -198,7 +198,15 @@ class MatrixConfig(Base):
     group_policy: Literal["open", "mention", "allowlist"] = "open"
     group_allow_from: list[str] = Field(default_factory=list)
     allow_room_mentions: bool = False
-
+class WeChatConfig(BaseModel):
+    """WeChat Official Account configuration."""
+    enabled: bool = False
+    app_id: str = ""  # 开发者ID(AppID)
+    app_secret: str = ""  # 开发者密码(AppSecret)
+    token: str = ""  # 令牌(Token) - for signature verification
+    encoding_aes_key: str = ""  # 消息加解密密钥(EncodingAESKey) - optional
+    webhook_path: str = "/webhook/wechat"  # Webhook URL path
+    allow_from: list[str] = Field(default_factory=list)  # Allowed OpenIDs
 class ChannelsConfig(Base):
     """Configuration for chat channels."""
 
@@ -208,6 +216,7 @@ class ChannelsConfig(Base):
     telegram: TelegramConfig = Field(default_factory=TelegramConfig)
     discord: DiscordConfig = Field(default_factory=DiscordConfig)
     feishu: FeishuConfig = Field(default_factory=FeishuConfig)
+    wechat: WeChatConfig = Field(default_factory=WeChatConfig)
     mochat: MochatConfig = Field(default_factory=MochatConfig)
     dingtalk: DingTalkConfig = Field(default_factory=DingTalkConfig)
     email: EmailConfig = Field(default_factory=EmailConfig)
@@ -278,6 +287,7 @@ class GatewayConfig(Base):
     host: str = "0.0.0.0"
     port: int = 18790
     heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
+    webhook_enabled: bool = False
 
 
 class WebSearchConfig(Base):

@@ -21,6 +21,7 @@ class ChannelManager:
     - Initialize enabled channels (Telegram, WhatsApp, etc.)
     - Start/stop channels
     - Route outbound messages
+    - Manage webhook server for webhook-based channels
     """
 
     def __init__(self, config: Config, bus: MessageBus):
@@ -28,6 +29,7 @@ class ChannelManager:
         self.bus = bus
         self.channels: dict[str, BaseChannel] = {}
         self._dispatch_task: asyncio.Task | None = None
+        self.webhook_server = None
 
         self._init_channels()
 
@@ -148,6 +150,18 @@ class ChannelManager:
                 logger.info("Matrix channel enabled")
             except ImportError as e:
                 logger.warning("Matrix channel not available: {}", e)
+        # WeChat channel
+        if self.config.channels.wechat.enabled:
+            try:
+                from nanobot.channels.wechat import WeChatChannel
+                self.channels["wechat"] = WeChatChannel(
+                    self.config.channels.wechat,
+                    self.bus,
+                    groq_api_key=self.config.providers.groq.api_key,
+                )
+                logger.info("WeChat channel enabled")
+            except ImportError as e:
+                logger.warning(f"WeChat channel not available: {e}")
 
     async def _start_channel(self, name: str, channel: BaseChannel) -> None:
         """Start a channel and log any exceptions."""
@@ -161,6 +175,9 @@ class ChannelManager:
         if not self.channels:
             logger.warning("No channels enabled")
             return
+        # Start webhook server if needed
+        if self._needs_webhook_server():
+            await self._start_webhook_server()
 
         # Start outbound dispatcher
         self._dispatch_task = asyncio.create_task(self._dispatch_outbound())
@@ -193,7 +210,38 @@ class ChannelManager:
                 logger.info("Stopped {} channel", name)
             except Exception as e:
                 logger.error("Error stopping {}: {}", name, e)
+        # Stop webhook server
+        if self.webhook_server:
+            await self.webhook_server.stop()
+            self.webhook_server = None
 
+    def _needs_webhook_server(self) -> bool:
+        """Check if any enabled channels require a webhook server."""
+        return (
+            self.config.channels.wechat.enabled or
+            self.config.gateway.webhook_enabled
+        )
+
+    async def _start_webhook_server(self) -> None:
+        """Start the webhook server and register webhook handlers."""
+        try:
+            from nanobot.channels.webhook_server import WebhookServer
+
+            self.webhook_server = WebhookServer(
+                host=self.config.gateway.host,
+                port=self.config.gateway.port
+            )
+            # Register WeChat webhook handler
+            if "wechat" in self.channels:
+                wechat_channel = self.channels["wechat"]
+                wechat_channel.register_with_server(self.webhook_server)
+            await self.webhook_server.start()
+            logger.info("Webhook server started and handlers registered")
+
+        except ImportError as e:
+            logger.error(f"Failed to start webhook server: {e}")
+        except Exception as e:
+            logger.error(f"Error starting webhook server: {e}")
     async def _dispatch_outbound(self) -> None:
         """Dispatch outbound messages to the appropriate channel."""
         logger.info("Outbound dispatcher started")
