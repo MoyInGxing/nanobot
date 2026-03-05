@@ -199,7 +199,13 @@ class MatrixConfig(Base):
     group_policy: Literal["open", "mention", "allowlist"] = "open"
     group_allow_from: list[str] = Field(default_factory=list)
     allow_room_mentions: bool = False
-
+class ScrmConfig(Base):
+    enabled: bool = False
+    allow_from: list[str] = Field(default_factory=lambda: ["*"])  # Not used by SCRM channel; keep non-empty to pass generic validation.
+    corp_tokens: dict[str, str] = Field(default_factory=dict)  # Mapping of corp_id to token for SCRM channels
+    whitelist: dict[str,list[str]] = Field(default_factory=dict)  # List of allowed corp_ids for SCRM channels
+    webhook_path: str = "/webhook/chat"  # Webhook URL path
+    scrm_domian: str = Field(default="")  # SCRM domain
 class ChannelsConfig(Base):
     """Configuration for chat channels."""
 
@@ -215,6 +221,7 @@ class ChannelsConfig(Base):
     slack: SlackConfig = Field(default_factory=SlackConfig)
     qq: QQConfig = Field(default_factory=QQConfig)
     matrix: MatrixConfig = Field(default_factory=MatrixConfig)
+    scrm: ScrmConfig = Field(default_factory=ScrmConfig)
 
 
 class AgentDefaults(Base):

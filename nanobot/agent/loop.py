@@ -17,7 +17,7 @@ from nanobot.agent.memory import MemoryStore
 from nanobot.agent.subagent import SubagentManager
 from nanobot.agent.tools.cron import CronTool
 from nanobot.agent.tools.filesystem import EditFileTool, ListDirTool, ReadFileTool, WriteFileTool
-from nanobot.agent.tools.message import MessageTool
+from nanobot.agent.tools.message import MessageTool, ScrmMessageTool
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.agent.tools.shell import ExecTool
 from nanobot.agent.tools.spawn import SpawnTool
@@ -126,6 +126,7 @@ class AgentLoop:
         self.tools.register(WebSearchTool(api_key=self.brave_api_key, proxy=self.web_proxy))
         self.tools.register(WebFetchTool(proxy=self.web_proxy))
         self.tools.register(MessageTool(send_callback=self.bus.publish_outbound))
+        self.tools.register(ScrmMessageTool(send_callback=self.bus.publish_outbound))
         self.tools.register(SpawnTool(manager=self.subagents))
         if self.cron_service:
             self.tools.register(CronTool(self.cron_service))
@@ -154,10 +155,10 @@ class AgentLoop:
 
     def _set_tool_context(self, channel: str, chat_id: str, message_id: str | None = None) -> None:
         """Update context for all tools that need routing info."""
-        for name in ("message", "spawn", "cron"):
+        for name in ("message", "scrm_message", "spawn", "cron"):
             if tool := self.tools.get(name):
                 if hasattr(tool, "set_context"):
-                    tool.set_context(channel, chat_id, *([message_id] if name == "message" else []))
+                    tool.set_context(channel, chat_id, *([message_id] if name in ("message", "scrm_message") else []))
 
     @staticmethod
     def _strip_think(text: str | None) -> str | None:
@@ -180,6 +181,7 @@ class AgentLoop:
     async def _run_agent_loop(
         self,
         initial_messages: list[dict],
+        channel: str,
         on_progress: Callable[..., Awaitable[None]] | None = None,
     ) -> tuple[str | None, list[str], list[dict]]:
         """Run the agent iteration loop. Returns (final_content, tools_used, messages)."""
@@ -193,7 +195,7 @@ class AgentLoop:
 
             response = await self.provider.chat(
                 messages=messages,
-                tools=self.tools.get_definitions(),
+                tools=self._get_tool_definitions_for_channel(channel),
                 model=self.model,
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
@@ -228,6 +230,15 @@ class AgentLoop:
                     tools_used.append(tool_call.name)
                     args_str = json.dumps(tool_call.arguments, ensure_ascii=False)
                     logger.info("Tool call: {}({})", tool_call.name, args_str[:200])
+                    if not self._is_tool_allowed_for_channel(channel, tool_call.name):
+                        result = (
+                            f"Error: Tool '{tool_call.name}' is not available on channel '{channel}'. "
+                            f"Use '{'scrm_message' if channel == 'scrm' else 'message'}' for messaging."
+                        )
+                        messages = self.context.add_tool_result(
+                            messages, tool_call.id, tool_call.name, result
+                        )
+                        continue
                     result = await self.tools.execute(tool_call.name, tool_call.arguments)
                     messages = self.context.add_tool_result(
                         messages, tool_call.id, tool_call.name, result
@@ -255,6 +266,26 @@ class AgentLoop:
             )
 
         return final_content, tools_used, messages
+
+    @staticmethod
+    def _is_tool_allowed_for_channel(channel: str, tool_name: str) -> bool:
+        """Enforce channel-specific message tool routing."""
+        if channel == "scrm":
+            return tool_name != "message"
+        if tool_name == "scrm_message":
+            return False
+        return True
+
+    def _get_tool_definitions_for_channel(self, channel: str) -> list[dict[str, Any]]:
+        """Return tool schemas filtered by channel policy."""
+        defs = self.tools.get_definitions()
+        return [
+            d for d in defs
+            if self._is_tool_allowed_for_channel(
+                channel,
+                d.get("function", {}).get("name", ""),
+            )
+        ]
 
     async def run(self) -> None:
         """Run the agent loop, dispatching messages as tasks to stay responsive to /stop."""
@@ -347,7 +378,7 @@ class AgentLoop:
                 history=history,
                 current_message=msg.content, channel=channel, chat_id=chat_id,
             )
-            final_content, _, all_msgs = await self._run_agent_loop(messages)
+            final_content, _, all_msgs = await self._run_agent_loop(messages, channel=channel)
             self._save_turn(session, all_msgs, 1 + len(history))
             self.sessions.save(session)
             return OutboundMessage(channel=channel, chat_id=chat_id,
@@ -415,6 +446,9 @@ class AgentLoop:
         if message_tool := self.tools.get("message"):
             if isinstance(message_tool, MessageTool):
                 message_tool.start_turn()
+        if scrm_message_tool := self.tools.get("scrm_message"):
+            if isinstance(scrm_message_tool, ScrmMessageTool):
+                scrm_message_tool.start_turn()
 
         history = session.get_history(max_messages=self.memory_window)
         initial_messages = self.context.build_messages(
@@ -433,7 +467,7 @@ class AgentLoop:
             ))
 
         final_content, _, all_msgs = await self._run_agent_loop(
-            initial_messages, on_progress=on_progress or _bus_progress,
+            initial_messages, channel=msg.channel, on_progress=on_progress or _bus_progress,
         )
 
         if final_content is None:
@@ -442,7 +476,9 @@ class AgentLoop:
         self._save_turn(session, all_msgs, 1 + len(history))
         self.sessions.save(session)
 
-        if (mt := self.tools.get("message")) and isinstance(mt, MessageTool) and mt._sent_in_turn:
+        message_sent = bool((mt := self.tools.get("message")) and isinstance(mt, MessageTool) and mt._sent_in_turn)
+        scrm_message_sent = bool((smt := self.tools.get("scrm_message")) and isinstance(smt, ScrmMessageTool) and smt._sent_in_turn)
+        if message_sent or scrm_message_sent:
             return None
 
         preview = final_content[:120] + "..." if len(final_content) > 120 else final_content

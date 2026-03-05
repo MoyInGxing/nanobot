@@ -297,7 +297,7 @@ def gateway(
     async def on_cron_job(job: CronJob) -> str | None:
         """Execute a cron job through the agent."""
         from nanobot.agent.tools.cron import CronTool
-        from nanobot.agent.tools.message import MessageTool
+        from nanobot.agent.tools.message import MessageTool, ScrmMessageTool
         reminder_note = (
             "[Scheduled Task] Timer finished.\n\n"
             f"Task '{job.name}' has been triggered.\n"
@@ -321,7 +321,14 @@ def gateway(
                 cron_tool.reset_cron_context(cron_token)
 
         message_tool = agent.tools.get("message")
-        if isinstance(message_tool, MessageTool) and message_tool._sent_in_turn:
+        scrm_message_tool = agent.tools.get("scrm_message")
+        if (
+            isinstance(message_tool, MessageTool)
+            and message_tool._sent_in_turn
+        ) or (
+            isinstance(scrm_message_tool, ScrmMessageTool)
+            and scrm_message_tool._sent_in_turn
+        ):
             return response
 
         if job.payload.deliver and job.payload.to and response:
@@ -335,7 +342,7 @@ def gateway(
     cron.on_job = on_cron_job
 
     # Create channel manager
-    channels = ChannelManager(config, bus)
+    channels = ChannelManager(config, bus, webhook_port=port)
 
     def _pick_heartbeat_target() -> tuple[str, str]:
         """Pick a routable channel/chat target for heartbeat-triggered messages."""

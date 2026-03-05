@@ -7,9 +7,9 @@ from typing import Any
 
 from loguru import logger
 
-from nanobot.bus.events import OutboundMessage
 from nanobot.bus.queue import MessageBus
 from nanobot.channels.base import BaseChannel
+from nanobot.channels.webhook_server import WebhookServer
 from nanobot.config.schema import Config
 
 
@@ -21,13 +21,16 @@ class ChannelManager:
     - Initialize enabled channels (Telegram, WhatsApp, etc.)
     - Start/stop channels
     - Route outbound messages
+    - Host shared webhook server for webhook-based channels
     """
 
-    def __init__(self, config: Config, bus: MessageBus):
+    def __init__(self, config: Config, bus: MessageBus, webhook_port: int = 18790):
         self.config = config
         self.bus = bus
         self.channels: dict[str, BaseChannel] = {}
         self._dispatch_task: asyncio.Task | None = None
+        self.webhook_server: WebhookServer | None = None
+        self.webhook_port = webhook_port
 
         self._init_channels()
 
@@ -38,6 +41,7 @@ class ChannelManager:
         if self.config.channels.telegram.enabled:
             try:
                 from nanobot.channels.telegram import TelegramChannel
+
                 self.channels["telegram"] = TelegramChannel(
                     self.config.channels.telegram,
                     self.bus,
@@ -51,6 +55,7 @@ class ChannelManager:
         if self.config.channels.whatsapp.enabled:
             try:
                 from nanobot.channels.whatsapp import WhatsAppChannel
+
                 self.channels["whatsapp"] = WhatsAppChannel(
                     self.config.channels.whatsapp, self.bus
                 )
@@ -62,6 +67,7 @@ class ChannelManager:
         if self.config.channels.discord.enabled:
             try:
                 from nanobot.channels.discord import DiscordChannel
+
                 self.channels["discord"] = DiscordChannel(
                     self.config.channels.discord, self.bus
                 )
@@ -73,6 +79,7 @@ class ChannelManager:
         if self.config.channels.feishu.enabled:
             try:
                 from nanobot.channels.feishu import FeishuChannel
+
                 self.channels["feishu"] = FeishuChannel(
                     self.config.channels.feishu, self.bus
                 )
@@ -96,6 +103,7 @@ class ChannelManager:
         if self.config.channels.dingtalk.enabled:
             try:
                 from nanobot.channels.dingtalk import DingTalkChannel
+
                 self.channels["dingtalk"] = DingTalkChannel(
                     self.config.channels.dingtalk, self.bus
                 )
@@ -107,6 +115,7 @@ class ChannelManager:
         if self.config.channels.email.enabled:
             try:
                 from nanobot.channels.email import EmailChannel
+
                 self.channels["email"] = EmailChannel(
                     self.config.channels.email, self.bus
                 )
@@ -118,6 +127,7 @@ class ChannelManager:
         if self.config.channels.slack.enabled:
             try:
                 from nanobot.channels.slack import SlackChannel
+
                 self.channels["slack"] = SlackChannel(
                     self.config.channels.slack, self.bus
                 )
@@ -129,6 +139,7 @@ class ChannelManager:
         if self.config.channels.qq.enabled:
             try:
                 from nanobot.channels.qq import QQChannel
+
                 self.channels["qq"] = QQChannel(
                     self.config.channels.qq,
                     self.bus,
@@ -141,6 +152,7 @@ class ChannelManager:
         if self.config.channels.matrix.enabled:
             try:
                 from nanobot.channels.matrix import MatrixChannel
+
                 self.channels["matrix"] = MatrixChannel(
                     self.config.channels.matrix,
                     self.bus,
@@ -149,15 +161,67 @@ class ChannelManager:
             except ImportError as e:
                 logger.warning("Matrix channel not available: {}", e)
 
+        # SCRM channel
+        if self.config.channels.scrm.enabled:
+            try:
+                from nanobot.channels.scrm import ScrmChannel
+
+                self.channels["scrm"] = ScrmChannel(self.config.channels.scrm, self.bus)
+                logger.info("SCRM channel enabled")
+            except ImportError as e:
+                logger.warning("SCRM channel not available: {}", e)
+
         self._validate_allow_from()
 
     def _validate_allow_from(self) -> None:
         for name, ch in self.channels.items():
-            if getattr(ch.config, "allow_from", None) == []:
+            allow = getattr(ch.config, "allow_from", None)
+            if allow == []:
                 raise SystemExit(
                     f'Error: "{name}" has empty allowFrom (denies all). '
                     f'Set ["*"] to allow everyone, or add specific user IDs.'
                 )
+
+    def _needs_webhook_server(self) -> bool:
+        """Whether any enabled channel needs the shared webhook server."""
+        webhook_channels = {"slack", "wechat", "scrm"}
+        return any(name in webhook_channels for name in self.channels)
+
+    async def _start_webhook_server(self) -> None:
+        """Start the shared webhook server and register channel handlers before setup."""
+        if not self._needs_webhook_server():
+            return
+
+        if self.webhook_server is not None:
+            return
+
+        self.webhook_server = WebhookServer(port=self.webhook_port)
+
+        # Register handlers before starting aiohttp runner to avoid frozen router errors.
+        for name, channel in self.channels.items():
+            if hasattr(channel, "register_with_server"):
+                try:
+                    channel.register_with_server(self.webhook_server)
+                    logger.info("Registered {} webhook handler", name)
+                except Exception as e:
+                    logger.error("Error registering {} webhook handler: {}", name, e)
+
+        try:
+            await self.webhook_server.start()
+        except Exception as e:
+            logger.error("Error starting webhook server: {}", e)
+            self.webhook_server = None
+
+    async def _stop_webhook_server(self) -> None:
+        """Stop shared webhook server if running."""
+        if self.webhook_server is None:
+            return
+        try:
+            await self.webhook_server.stop()
+        except Exception as e:
+            logger.error("Error stopping webhook server: {}", e)
+        finally:
+            self.webhook_server = None
 
     async def _start_channel(self, name: str, channel: BaseChannel) -> None:
         """Start a channel and log any exceptions."""
@@ -174,6 +238,9 @@ class ChannelManager:
 
         # Start outbound dispatcher
         self._dispatch_task = asyncio.create_task(self._dispatch_outbound())
+
+        # Start webhook server first so webhook channels can receive callbacks.
+        await self._start_webhook_server()
 
         # Start channels
         tasks = []
@@ -204,16 +271,15 @@ class ChannelManager:
             except Exception as e:
                 logger.error("Error stopping {}: {}", name, e)
 
+        await self._stop_webhook_server()
+
     async def _dispatch_outbound(self) -> None:
         """Dispatch outbound messages to the appropriate channel."""
         logger.info("Outbound dispatcher started")
 
         while True:
             try:
-                msg = await asyncio.wait_for(
-                    self.bus.consume_outbound(),
-                    timeout=1.0
-                )
+                msg = await asyncio.wait_for(self.bus.consume_outbound(), timeout=1.0)
 
                 if msg.metadata.get("_progress"):
                     if msg.metadata.get("_tool_hint") and not self.config.channels.send_tool_hints:
@@ -244,7 +310,7 @@ class ChannelManager:
         return {
             name: {
                 "enabled": True,
-                "running": channel.is_running
+                "running": channel.is_running,
             }
             for name, channel in self.channels.items()
         }
